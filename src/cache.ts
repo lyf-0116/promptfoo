@@ -134,6 +134,9 @@ function getCacheInstance() {
       });
     const clear = cacheInstance.clear.bind(cacheInstance);
     cacheInstance.clear = async () => {
+      // Fence readers and publishers before the store is emptied, then advance again
+      // so a read that raced the clear cannot publish its pre-clear value.
+      cacheClearGeneration += 1;
       const result = await clear();
       cacheClearGeneration += 1;
       return result;
@@ -218,6 +221,7 @@ function getUnscopedCacheKey(cacheKey: string, namespace: string) {
 
 async function clearNamespacedCache(cache: Cache, namespace: string) {
   const namespacePrefix = `${namespace}:`;
+  cacheClearGeneration += 1;
 
   for (const store of cache.stores) {
     if (!store.iterator) {
@@ -1042,12 +1046,15 @@ export async function fetchWithCache<T = unknown>(
 
   const cache = getCacheInstance();
 
+  const cacheGenerationBeforeRead = getCacheClearGeneration();
   const cachedResponse = await waitForPromiseWithAbort(
     cache.get<SerializedFetchResponse>(cacheKey),
     signal,
   );
   throwIfAborted(signal);
-  if (cachedResponse != null) {
+  const invalidatedDuringRead =
+    cachedResponse != null && getCacheClearGeneration() !== cacheGenerationBeforeRead;
+  if (cachedResponse != null && !invalidatedDuringRead) {
     const result = deserializeFetchResponse<T>(
       cachedResponse,
       true,
@@ -1073,7 +1080,11 @@ export async function fetchWithCache<T = unknown>(
   }
 
   // Only share an active transport when its deadline works for both callers.
-  const inflightCacheKey = `${timeoutMs}:${getAbortSignalScopedKey(cacheKey, signal)}`;
+  const publicationGeneration = getCacheClearGeneration();
+  const inflightCacheKey = `${publicationGeneration}:${timeoutMs}:${getAbortSignalScopedKey(
+    cacheKey,
+    signal,
+  )}`;
   let inflightResponse = inflightFetchResponses.get(inflightCacheKey);
   const coalesced = inflightResponse !== undefined;
   if (!inflightResponse) {
@@ -1094,19 +1105,25 @@ export async function fetchWithCache<T = unknown>(
         }
       },
     );
+    const entry = { response, rateLimitBackoff } as InflightFetchResponse;
     const publication = response
       .then(async (preparedResponse) => {
-        if (preparedResponse.cacheable) {
+        if (preparedResponse.cacheable && getCacheClearGeneration() === publicationGeneration) {
           await cache.set(cacheKey, preparedResponse.response);
         }
       })
       .finally(() => {
-        inflightFetchResponses.delete(inflightCacheKey);
+        // A clear can install a newer request under the same key while this older
+        // publication is still settling. Never let the old owner remove it.
+        if (inflightFetchResponses.get(inflightCacheKey) === entry) {
+          inflightFetchResponses.delete(inflightCacheKey);
+        }
       });
     // Publication may reject after a caller stops waiting or the transport fails.
     void publication.catch(() => undefined);
-    inflightResponse = { response, publication, rateLimitBackoff };
-    inflightFetchResponses.set(inflightCacheKey, inflightResponse);
+    entry.publication = publication;
+    inflightResponse = entry;
+    inflightFetchResponses.set(inflightCacheKey, entry);
   }
 
   if (notifyRateLimitBackoff) {

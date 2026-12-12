@@ -14,6 +14,7 @@ import {
 import { cloudConfig } from '../src/globalConfig/cloud';
 import logger from '../src/logger';
 import { clearAgentCache } from '../src/util/fetch/index';
+import { createDeferred } from './util/utils';
 
 import type { CacheOptions } from '../src/types/cache';
 import type { FetchOptions } from '../src/util/fetch/types';
@@ -192,6 +193,42 @@ describe('request identity and replay', () => {
     ]);
     expect((await request()).data).toBe(1);
     expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it('fences a response publication that finishes after cache invalidation', async () => {
+    const stale = createDeferred<Response>();
+    transport
+      .mockImplementationOnce(() => stale.promise)
+      .mockResolvedValueOnce(Response.json({ answer: 'fresh' }));
+
+    const firstRun = call({}, url, true);
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(1));
+    await clearCache();
+    stale.resolve(Response.json({ answer: 'stale' }));
+    expect(await firstRun).toMatchObject({ data: { answer: 'stale' }, cached: false });
+
+    expect(await call()).toMatchObject({ data: { answer: 'fresh' }, cached: false });
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a cached read that was in flight when the cache was invalidated', async () => {
+    const lookup = createDeferred<string>();
+    vi.spyOn(getCache(), 'get').mockReturnValueOnce(lookup.promise);
+    transport.mockResolvedValueOnce(Response.json({ answer: 'fresh' }));
+
+    const pending = call({}, url, true);
+    await clearCache();
+    lookup.resolve(
+      JSON.stringify({
+        data: { answer: 'stale' },
+        status: 200,
+        statusText: 'OK',
+        latencyMs: 1,
+      }),
+    );
+
+    expect(await pending).toMatchObject({ data: { answer: 'fresh' }, cached: false });
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 
   it('reports an empty HTTP error body and refetches the next time', async () => {
